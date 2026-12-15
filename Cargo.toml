@@ -1,0 +1,35 @@
+[package]
+name = "qq-music-api-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Rust rewrite of Milayer's QQ Music backend: search, playback, scan login and QRC to TTML lyrics"
+license = "MIT"
+repository = "https://github.com/YinXue427/qq-music-api-rs"
+
+[lib]
+name = "qq_music_api_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qq-music-api-rs"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "gzip", "brotli", "deflate", "json"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_urlencoded = "0.7"
+base64 = "0.22"
+rand = "0.8"
+percent-encoding = "2"
+sha1 = "0.10"
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+futures-util = "0.3"
+lyrics-helper = { version = "0.6.3", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+strip = true
