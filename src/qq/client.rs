@@ -130,6 +130,12 @@ pub async fn post(st: &AppState, body: Value, cookie: &Cookie) -> ApiResult<Valu
             comm.insert("g_tk".into(), json!(hash33(&key)));
         }
     }
+    if let Some(login_type) = cookie
+        .get("tmeLoginType")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+    {
+        comm.insert("tmeLoginType".into(), json!(login_type));
+    }
     if let Some(custom) = body.get("comm").and_then(Value::as_object) {
         for (k, v) in custom {
             comm.insert(k.clone(), v.clone());

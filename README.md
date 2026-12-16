@@ -81,25 +81,58 @@ docker run --rm -p 3000:3000 qq-music-api-rs
 | `/playlist/subscribe` | 收藏歌单 |
 | `/artist/sub`、`/artist/sublist` | 关注歌手 / 关注列表 |
 
-### 扫码登录
+### 扫码登录（三条通道）
+
+所有通道共用 `<key>` 和 `/login/qr/check`，出码时用 `channel` 选通道：
+
+| channel | 扫码 App | 有效期 | 实现 |
+| --- | --- | --- | --- |
+| `app`（默认） | QQ 音乐 App | 900s | `music.login.LoginServer.CreateQRCode` + MQTT over WebSocket 推送 / `GetQRCodeStatus` 轮询 → `Login`（`tmeLoginType=6`） |
+| `qq` | 手机 QQ | 120s | QQ 互联 `ptqrshow` → `ptqrlogin` → `check_sig` → `login_jump` → `authorize` → `QQConnectLogin.QQLogin`（`loginType=2`） |
+| `wx` | 微信 | 300s | 微信开放平台 `qrconnect` → 长轮询 `lp.open.weixin.qq.com/connect/l/qrconnect` → `LoginServer.Login`（`tmeLoginType=1`） |
 
 | 接口 | 说明 |
 | --- | --- |
-| `/login/qr/key` | 只创建会话并返回 `unikey`（兼容旧版） |
-| `/login/qr/create` | 创建二维码，返回 `key`、`qrimg`（base64 data URL）、`expiresIn` |
+| `/login/qr/key` | 兼容接口：创建 `app` 通道会话并返回 `unikey` |
+| `/login/qr/create?channel=app\|qq\|wx` | 创建对应通道二维码，返回 `key`、`qrimg`（base64 data URL）、`expiresIn`、`tip` |
 | `/login/qr/check?key=...` | 轮询状态 |
 
-`/login/qr/check` 的 `code` 与上游约定一致：
+`/login/qr/check` 的 `code` 三个通道统一：
 
 | code | 含义 |
 | --- | --- |
 | `801` | 等待扫码 |
 | `802` | 已扫码，等待手机确认 |
 | `803` | 登录成功，响应带 `cookie`、`nickname`、`avatar` |
-| `800` | 二维码已过期 |
+| `800` | 二维码已过期（重新 create） |
 | `804` | 已取消 |
 
-二维码内容是 QQ 音乐的授权页，**QQ 音乐 App、QQ、微信** 扫同一个码都能确认。会话默认 15 分钟过期，存在进程内存里，不落盘。
+会话只存在进程内存里，扫码后的轮询都在后端后台任务完成。
+
+#### 三条通道的原理
+
+**QQ 音乐 App（`app`）**：`CreateQRCode`（`tmeAppID=qqmusic`）生成 QQ 音乐授权页二维码，QQ 音乐 App 扫码确认。后端通过 `wss://mu.y.qq.com/ws/handshake` 的 MQTT 推送和 `GetQRCodeStatus` 轮询双通道拿状态，只有拿到 `token` 才调 `Login`（`loginType=6, needCookie=1`）换 Cookie。
+
+**手机 QQ（`qq`）**：走 QQ 互联网页登录（官方「QQ 登录」同一套），不依赖 Node、也不需要浏览器：
+
+1. `GET https://xui.ptlogin2.qq.com/ssl/ptqrshow`（`appid=716027609`, `pt_3rd_aid=100497308`, `daid=383`）拿 PNG 二维码和 `qrsig` Cookie。
+2. 后台每 1.6s 调 `ptqrlogin`，带 `ptqrtoken = hash33(qrsig, 0)`：`66` 等待、`67` 已扫码、`65` 过期、`0` 确认（`ptuiCB` 第三个参数是 `check_sig` 地址）。
+3. `GET check_sig` → 302 到 `graph.qq.com/oauth2.0/login_jump`，拿到 `p_uin` / `p_skey` / `pt_oauth_token`。
+4. `GET login_jump` → `POST graph.qq.com/oauth2.0/authorize`（`g_tk=hash33(p_skey, 5381)`、随机 `state`、`client_id=100497308`）→ 302 到 `y.qq.com/portal/wx_redirect.html?code=...`。
+5. `POST u.y.qq.com/cgi-bin/musicu.fcg`，模块 `QQConnectLogin.LoginServer`，方法 `QQLogin`，`param={code}`，拿到 `musicid` / `musickey`（`loginType=2`）。
+
+**微信（`wx`）**：走 QQ 音乐网页端「微信登录」用的微信开放平台 OAuth，appid 和回调是网页公开值，不需要自己申请应用：
+
+1. `GET https://open.weixin.qq.com/connect/qrconnect`（`appid=wx48db31d50e334801`、`scope=snsapi_login`、`redirect_uri=https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/`）从页面里取 `uuid`。
+2. `GET https://open.weixin.qq.com/connect/qrcode/{uuid}` 取二维码图片。
+3. 后台长轮询 `https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid=...`，解析 `window.wx_errcode=...;window.wx_code='...'`：`408` 等待、`404` 已扫码（之后带 `last=404`）、`405` 确认、`402` 过期、`403` 取消。
+4. `POST https://u.y.qq.com/cgi-bin/musicu.fcg`，模块 `music.login.LoginServer`，方法 `Login`，`param={code, strAppid}`，`comm` 带 `tmeLoginType=1`，换回 `musicid` / `musickey`。
+
+**Cookie 里为什么要带 `tmeLoginType`**：QQ 音乐按账号来源校验这个字段，QQ 音乐 App 是 `6`，手机 QQ 是 `2`，微信是 `1`。后续业务请求会在 `comm` 里带同一个值，带错会被上游拒绝。三条通道统一生成：
+
+```
+uin=<id>; qqmusic_uin=<id>; qqmusic_key=<key>; qm_keyst=<key>; tmeLoginType=<1|2|6>
+```
 
 ## QQ 音乐接口是怎么调通的
 
@@ -163,7 +196,7 @@ src/
    ├─ mod.rs        路由表 + 搜索/歌曲/歌单/推荐等处理器 + QRC→TTML
    ├─ client.rs     musics.fcg 签名与请求、Cookie 头
    ├─ map.rs        QQ 原始字段 → 网易云形状
-   ├─ qr.rs         扫码登录会话
+   ├─ qr.rs         三通道扫码登录（QQ 音乐 App / 手机 QQ / 微信）与会话
    └─ mqtt.rs       MQTT over WebSocket 推送监听
 ```
 
@@ -176,7 +209,7 @@ src/
 ## 已知限制
 
 - VIP / 付费歌曲的播放地址受 QQ 音乐版权策略限制，可能返回空 URL；搜索、歌词、歌单等元数据不受影响。
-- 扫码登录的完整成功流程需要真实 QQ / 微信 / QQ 音乐 App 扫码确认；二维码、轮询与状态码已实现，仓库内没有可用的测试账号，因此未提供自动化端到端登录测试。
+- 扫码登录三条通道均需真实 App 扫码确认，仓库不内置测试账号，因此没有自动化端到端登录测试；本地已用真实 App 扫码验证可用。
 - 上游偶发超时（503），客户端重试即可。
 
 ## License
