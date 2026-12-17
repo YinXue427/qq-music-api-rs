@@ -13,6 +13,8 @@ use serde_json::{json, Map, Value};
 use sha1::{Digest, Sha1};
 
 const API_URL: &str = "https://u.y.qq.com/cgi-bin/musics.fcg";
+const MOBILE_API_URL: &str = "https://u.y.qq.com/cgi-bin/musicu.fcg";
+const UA_MOBILE: &str = "QQMusic 14090008(android 10)";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36";
 
 pub fn guid() -> String {
@@ -148,6 +150,72 @@ pub async fn post(st: &AppState, body: Value, cookie: &Cookie) -> ApiResult<Valu
         .post(format!("{}?sign={}", API_URL, sign))
         .header(CONTENT_TYPE, "application/json")
         .header(USER_AGENT, UA)
+        .header(REFERER, "https://y.qq.com/")
+        .header(ORIGIN, "https://y.qq.com");
+    if !cookie.is_empty() {
+        req = req.header(COOKIE, cookie_header(cookie));
+    }
+    let resp = req.json(&body).send().await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        return Err(ApiError::upstream(format!(
+            "QQ Music HTTP {}: {}",
+            status.as_u16(),
+            truncate(&text, 180)
+        )));
+    }
+    let value: Value = serde_json::from_str(&text).map_err(|e| {
+        ApiError::upstream(format!("QQ Music 返回的不是 JSON: {} ({})", e, truncate(&text, 120)))
+    })?;
+    Ok(value)
+}
+
+/// 发送 QQ 音乐客户端（Android 协议）`musicu.fcg` 请求。
+/// 每日 30 首、猜你喜欢、推荐歌单广场这几个模块只在移动端协议下返回数据。
+/// 登录态放在 comm 的 `qq` / `authst` / `tmeLoginType` 里，同时沿用 Cookie 头。
+pub async fn post_mobile(st: &AppState, body: Value, cookie: &Cookie) -> ApiResult<Value> {
+    let mut body = body;
+    let uin = qq_uin(cookie);
+    let key = qq_key(cookie);
+    let device = guid();
+    let mut comm = Map::new();
+    comm.insert("ct".into(), json!(11));
+    comm.insert("cv".into(), json!(14090008));
+    comm.insert("v".into(), json!(14090008));
+    comm.insert("chid".into(), json!("10003505"));
+    comm.insert("tmeAppID".into(), json!("qqmusic"));
+    comm.insert("QIMEI".into(), json!(""));
+    comm.insert("QIMEI36".into(), json!(""));
+    comm.insert("OpenUDID".into(), json!(device));
+    comm.insert("udid".into(), json!(device));
+    comm.insert("OpenUDID2".into(), json!(device));
+    comm.insert("aid".into(), json!(guid()));
+    comm.insert("os_ver".into(), json!("10"));
+    comm.insert("phonetype".into(), json!("MI 6"));
+    comm.insert("devicelevel".into(), json!("29"));
+    comm.insert("newdevicelevel".into(), json!("29"));
+    comm.insert("rom".into(), json!("xiaomi/sagit/sagit:10/QKQ1.200122.001:user/release-keys"));
+    if !uin.is_empty() && !key.is_empty() {
+        comm.insert("qq".into(), json!(uin));
+        comm.insert("authst".into(), json!(key));
+    }
+    let login_type = cookie
+        .get("tmeLoginType")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(6);
+    comm.insert("tmeLoginType".into(), json!(login_type));
+    if let Some(custom) = body.get("comm").and_then(Value::as_object) {
+        for (k, v) in custom {
+            comm.insert(k.clone(), v.clone());
+        }
+    }
+    body["comm"] = Value::Object(comm);
+    let mut req = st
+        .http
+        .post(MOBILE_API_URL)
+        .header(CONTENT_TYPE, "application/json")
+        .header(USER_AGENT, UA_MOBILE)
         .header(REFERER, "https://y.qq.com/")
         .header(ORIGIN, "https://y.qq.com");
     if !cookie.is_empty() {

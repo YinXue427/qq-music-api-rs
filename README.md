@@ -62,8 +62,9 @@ docker run --rm -p 3000:3000 qq-music-api-rs
 | 接口 | 说明 |
 | --- | --- |
 | `/toplist` | 榜单 |
-| `/personalized` | 推荐歌单 |
-| `/recommend/songs` | 每日推荐（需要登录 cookie） |
+| `/personalized`、`/recommend/playlists` | 推荐歌单（歌单广场推荐，登录后更贴近账号口味） |
+| `/recommend/songs`、`/user/daily-songs` | 每日 30 首（需要登录 cookie） |
+| `/user/guess-you-like` | 猜你喜欢（需要登录 cookie，每次一批 5 首） |
 | `/playlist/detail` | 歌单详情（`id`） |
 | `/playlist/track/all` | 歌单歌曲（`id`、`limit`、`offset`） |
 | `/album` | 专辑详情 |

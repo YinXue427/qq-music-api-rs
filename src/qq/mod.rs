@@ -35,7 +35,10 @@ pub fn routes() -> Vec<Route> {
         r!("/lyric/ttml", "QQ TTML 歌词", lyric_ttml),
         r!("/toplist", "QQ 榜单", toplist),
         r!("/personalized", "QQ 推荐歌单", personalized),
+        r!("/recommend/playlists", "QQ 推荐歌单广场", recommend_playlists),
         r!("/recommend/songs", "QQ 每日推荐", recommend_songs),
+        r!("/user/daily-songs", "QQ 每日30首", daily_songs),
+        r!("/user/guess-you-like", "QQ 猜你喜欢", guess_you_like),
         r!("/playlist/detail", "QQ 歌单详情", playlist_detail),
         r!("/playlist/track/all", "QQ 歌单歌曲", playlist_tracks),
         r!("/album", "QQ 专辑", album_detail),
@@ -613,8 +616,50 @@ async fn toplist(st: Ctx, p: Params) -> ApiResult<ApiResponse> {
     Ok(ApiResponse::ok(json!({ "code": 200, "list": list })))
 }
 
+async fn post_mobile(st: &Ctx, p: &Params, req: Value) -> ApiResult<Value> {
+    let body = json!({ "req_0": req });
+    client::post_mobile(st.as_ref(), body, &p.cookie).await
+}
+
+fn mobile_data(v: &Value) -> ApiResult<&Value> {
+    if let Some(code) = v.get("code").and_then(Value::as_i64) {
+        if code != 0 {
+            return Err(ApiError::upstream(format!(
+                "QQ Music 返回错误码 {}：{}",
+                code,
+                v.get("msg").and_then(Value::as_str).unwrap_or("")
+            )));
+        }
+    }
+    let req = v
+        .get("req_0")
+        .ok_or_else(|| ApiError::upstream("QQ Music 响应缺少 req_0"))?;
+    let code = req.get("code").and_then(Value::as_i64).unwrap_or(0);
+    if code != 0 {
+        if code == 80120 || code == 1000 {
+            return Err(ApiError::new(
+                401,
+                json!({ "code": 401, "msg": "需要登录 QQ 音乐" }),
+            ));
+        }
+        return Err(ApiError::upstream(format!(
+            "QQ Music 返回错误码 {}：{}",
+            code,
+            req.get("msg").and_then(Value::as_str).unwrap_or("")
+        )));
+    }
+    req.get("data")
+        .filter(|d| !d.is_null())
+        .ok_or_else(|| ApiError::upstream("QQ Music 响应缺少 data"))
+}
+
 async fn recommend_songs(st: Ctx, p: Params) -> ApiResult<ApiResponse> {
-    // QQ 的“今日私享”需要登录后解析页面；这里用热歌榜作为稳定的每日推荐兜底。
+    // 登录后优先读账号自己的「每日 30 首」；未登录或上游异常时退回热歌榜。
+    if !p.cookie.is_empty() {
+        if let Ok(res) = daily_songs_inner(&st, &p).await {
+            return Ok(res);
+        }
+    }
     let v = top_detail(&st, &p, 26).await?;
     let mut songs: Vec<Value> = arr_at(body_data(&v), "/songInfoList")
         .iter()
@@ -628,68 +673,120 @@ async fn recommend_songs(st: Ctx, p: Params) -> ApiResult<ApiResponse> {
     })))
 }
 
-async fn personalized(st: Ctx, p: Params) -> ApiResult<ApiResponse> {
-    let limit = p.i64_or("limit", 12).max(1).min(30) as usize;
-    let body = json!({
-        "result": {
-            "module": "music.recommend.RecommendFeed",
-            "method": "get_recommend_feed",
-            "param": {
-                "direction": 0,
-                "page": 1,
-                "v_cache": [],
-                "v_uniq": [],
-                "s_num": 0,
-            }
+async fn daily_songs_inner(st: &Ctx, p: &Params) -> ApiResult<ApiResponse> {
+    let v = post_mobile(
+        st,
+        p,
+        json!({
+            "module": "music.srfDissInfo.aiDissInfo",
+            "method": "uniform_get_Dissinfo",
+            "param": { "dirid": 202, "optype": 3, "tag": 1, "userinfo": 0, "pic_dpi": 300 }
+        }),
+    )
+    .await?;
+    let data = mobile_data(&v)?;
+    let songs: Vec<Value> = arr_at(data, "/songlist").iter().map(map::song).collect();
+    Ok(ApiResponse::ok(json!({
+        "code": 200,
+        "data": { "dailySongs": songs.clone() },
+        "songs": songs
+    })))
+}
+
+async fn daily_songs(st: Ctx, p: Params) -> ApiResult<ApiResponse> {
+    daily_songs_inner(&st, &p).await
+}
+
+async fn guess_you_like(st: Ctx, p: Params) -> ApiResult<ApiResponse> {
+    let v = post_mobile(
+        &st,
+        &p,
+        json!({
+            "module": "music.radioProxy.MbTrackRadioSvr",
+            "method": "get_radio_track",
+            "param": { "id": 99, "firstplay": 1, "num": 15 }
+        }),
+    )
+    .await?;
+    let data = mobile_data(&v)?;
+    let songs: Vec<Value> = arr_at(data, "/tracks").iter().map(map::song).collect();
+    if songs.is_empty() {
+        return Err(ApiError::upstream("QQ 猜你喜欢暂时没有返回歌曲"));
+    }
+    Ok(ApiResponse::ok(json!({
+        "code": 200,
+        "songs": songs.clone(),
+        "data": { "songs": songs }
+    })))
+}
+
+fn cover_from_basic(basic: &Value) -> String {
+    let cover = basic.get("cover").cloned().unwrap_or(Value::Null);
+    for key in ["default_url", "big_url", "medium_url", "small_url"] {
+        let u = map::str_at(&cover, key);
+        if !u.is_empty() {
+            return map::https(u);
         }
-    });
-    let v = post(&st, &p, body).await?;
-    check_qq(&v)?;
+    }
+    String::new()
+}
+
+async fn recommend_playlists(st: Ctx, p: Params) -> ApiResult<ApiResponse> {
+    let limit = p.i64_or("limit", 30).max(1).min(60) as usize;
+    let v = post_mobile(
+        &st,
+        &p,
+        json!({
+            "module": "music.playlist.PlaylistSquare",
+            "method": "GetRecommendFeed",
+            "param": { "From": 0, "Size": limit }
+        }),
+    )
+    .await?;
+    let data = mobile_data(&v)?;
     let mut result = Vec::new();
-    if let Some(shelves) = v.pointer("/result/data/v_shelf").and_then(Value::as_array) {
-        for shelf in shelves {
-            let niches = shelf.get("v_niche").and_then(Value::as_array);
-            if let Some(niches) = niches {
-                for niche in niches {
-                    if let Some(cards) = niche.get("v_card").and_then(Value::as_array) {
-                        for card in cards {
-                            let id = card
-                                .get("id")
-                                .and_then(|x| x.as_str().map(str::to_string).or_else(|| x.as_u64().map(|n| n.to_string())))
-                                .unwrap_or_default();
-                            if id.is_empty() {
-                                continue;
-                            }
-                            let name = card.get("title").and_then(Value::as_str).unwrap_or("推荐歌单");
-                            let cover = card.get("cover").and_then(Value::as_str).unwrap_or("");
-                            let play = card
-                                .get("cnt")
-                                .and_then(Value::as_u64)
-                                .or_else(|| card.pointer("/miscellany/cnt").and_then(Value::as_u64))
-                                .unwrap_or(0);
-                            result.push(json!({
-                                "id": id,
-                                "name": name,
-                                "picUrl": cover,
-                                "coverImgUrl": cover,
-                                "playCount": play,
-                            }));
-                            if result.len() >= limit {
-                                break;
-                            }
-                        }
-                    }
-                    if result.len() >= limit {
-                        break;
-                    }
-                }
+    if let Some(entries) = data.get("List").and_then(Value::as_array) {
+        for entry in entries {
+            let basic = entry
+                .pointer("/Playlist/basic")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let tid = basic
+                .get("tid")
+                .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(0);
+            if tid == 0 {
+                continue;
             }
+            let cover = cover_from_basic(&basic);
+            let creator = basic.get("creator").cloned().unwrap_or(Value::Null);
+            let nick = map::str_at(&creator, "nick");
+            result.push(json!({
+                "id": tid.to_string(),
+                "name": map::str_at(&basic, "title"),
+                "picUrl": cover,
+                "coverImgUrl": cover,
+                "playCount": map::u64_at(&basic, "play_cnt"),
+                "trackCount": map::u64_at(&basic, "song_cnt"),
+                "description": map::str_at(&basic, "desc"),
+                "creator": {
+                    "nickname": if nick.is_empty() { "QQ 音乐" } else { nick },
+                    "userId": map::u64_at(&creator, "uin"),
+                },
+            }));
             if result.len() >= limit {
                 break;
             }
         }
     }
+    if result.is_empty() {
+        return Err(ApiError::upstream("QQ 推荐歌单暂时没有返回歌单"));
+    }
     Ok(ApiResponse::ok(json!({ "code": 200, "result": result })))
+}
+
+async fn personalized(st: Ctx, p: Params) -> ApiResult<ApiResponse> {
+    recommend_playlists(st, p).await
 }
 
 async fn top_detail(st: &Ctx, p: &Params, id: u64) -> ApiResult<Value> {
